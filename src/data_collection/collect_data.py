@@ -31,14 +31,14 @@ import argparse
 
 def get_args():
     parser = argparse.ArgumentParser(description="Collect restaurant data from Google Maps")
-    parser.add_argument("--lat-min", type=float, default=51.2868, help="Min Latitude")
-    parser.add_argument("--lat-max", type=float, default=51.6919, help="Max Latitude")
-    parser.add_argument("--lon-min", type=float, default=-0.5103, help="Min Longitude")
-    parser.add_argument("--lon-max", type=float, default=0.3340, help="Max Longitude")
+    parser.add_argument("--lat-min", type=float, default=-34.980223, help="Min Latitude")
+    parser.add_argument("--lat-max", type=float, default=-34.840710, help="Max Latitude")
+    parser.add_argument("--lon-min", type=float, default=138.483725, help="Min Longitude")
+    parser.add_argument("--lon-max", type=float, default=138.642882, help="Max Longitude")
     parser.add_argument("--grid-step", type=float, default=1.5, help="Grid step in km")
     parser.add_argument("--radius", type=int, default=1500, help="Search radius in meters")
     parser.add_argument("--output-dir", type=str, default="data/raw", help="Output directory")
-    parser.add_argument("--city-name", type=str, default="london", help="City name for file naming")
+    parser.add_argument("--city-name", type=str, default="adelaide", help="City name for file naming")
     return parser.parse_known_args()[0]
 
 args = get_args()
@@ -251,27 +251,151 @@ def safe_request(url: str, params: Dict, max_retries: int = MAX_RETRIES) -> Dict
         try:
             resp = requests.get(url, params=params, timeout=30)
             if resp.status_code == 200:
-                return resp.json()
+                try:
+                    data = resp.json()
+                    # Check if response is a dict (should always be for JSON)
+                    if not isinstance(data, dict):
+                        print(f"[error] API returned non-dict JSON: {type(data)}, value: {str(data)[:200]}")
+                        if attempt < max_retries:
+                            sleep = min(REQUEST_SLEEP_S * (2 ** (attempt - 1)), 8.0)
+                            time.sleep(sleep)
+                            continue
+                        raise RuntimeError(f"Invalid API response format: {type(data)}")
+                    
+                    # Check API status and fail fast on configuration errors
+                    status = data.get("status")
+                    if status == "REQUEST_DENIED":
+                        error_msg = data.get("error_message", "Unknown error")
+                        
+                        # Check for specific error types
+                        if "expired" in error_msg.lower() or "expired" in str(error_msg).lower():
+                            print(f"\n[error] Google Places API key error: {error_msg}")
+                            print(f"[error] Status: {status}\n")
+                            print("[info] This error can occur for several reasons:")
+                            print("  1. **New API Key Not Yet Activated**:")
+                            print("     - New Google API keys can take up to 10 minutes to become active")
+                            print("     - Wait 10 minutes and try again")
+                            print("  2. **API Key Actually Expired/Invalid**:")
+                            print("     - Go to https://console.cloud.google.com/apis/credentials")
+                            print("     - Check if your API key exists and is valid")
+                            print("     - If needed, create a new API key and update your .env file")
+                            print("  3. **Billing/Quota Issues**:")
+                            print("     - Go to https://console.cloud.google.com/billing")
+                            print("     - Ensure billing is enabled for your project")
+                            print("     - Check API quotas at https://console.cloud.google.com/apis/api/places-backend.googleapis.com/quotas")
+                            print("  4. **API Key Restrictions**:")
+                            print("     - Go to https://console.cloud.google.com/apis/credentials")
+                            print("     - Click on your API key")
+                            print("     - Under 'API restrictions', ensure 'Places API' (legacy) is enabled")
+                            print("     - If you have IP/HTTP referrer restrictions, ensure they allow your requests")
+                            print("\n")
+                            raise RuntimeError(f"API key error: {error_msg}. See instructions above to resolve.")
+                        else:
+                            print(f"\n[error] Google Places API (Legacy) is not enabled for your project.")
+                            print(f"[error] Status: {status}")
+                            print(f"[error] Message: {error_msg}\n")
+                            print("[info] To enable the legacy Places API:")
+                            print("  1. Go to https://console.cloud.google.com/apis/library")
+                            print("  2. Search for 'Places API' (NOT 'Places API (New)')")
+                            print("  3. Click on 'Places API' and press 'ENABLE'")
+                            print("  4. Ensure your API key has access to this API:")
+                            print("     - Go to https://console.cloud.google.com/apis/credentials")
+                            print("     - Click on your API key")
+                            print("     - Under 'API restrictions', ensure 'Places API' is enabled")
+                            print("\n[info] Note: Google is deprecating the legacy Places API.")
+                            print("  If you cannot enable it, you may need to use 'Places API (New)' instead.")
+                            print("  See: https://developers.google.com/maps/legacy#LegacyApiNotActivatedMapError\n")
+                            raise RuntimeError("Places API (Legacy) is not enabled. Please enable it in Google Cloud Console.")
+                    
+                    return data
+                except ValueError as e:
+                    print(f"[error] Failed to parse JSON response: {e}")
+                    print(f"[error] Response text: {resp.text[:500]}")
+                    if attempt < max_retries:
+                        sleep = min(REQUEST_SLEEP_S * (2 ** (attempt - 1)), 8.0)
+                        time.sleep(sleep)
+                        continue
+                    raise RuntimeError(f"Failed to parse JSON: {e}")
             else:
                 print(f"[warn] HTTP {resp.status_code}: {resp.text[:200]}")
+        except RuntimeError:  # Re-raise API configuration errors immediately
+            raise
         except requests.RequestException as e:
-            print(f"[warn] Request error: {e}")
-        sleep = min(REQUEST_SLEEP_S * (2 ** (attempt - 1)), 8.0)
-        time.sleep(sleep)
+            print(f"[warn] Request error (attempt {attempt}/{max_retries}): {e}")
+        except Exception as e:
+            print(f"[warn] Unexpected error (attempt {attempt}/{max_retries}): {type(e).__name__}: {e}")
+        
+        if attempt < max_retries:
+            sleep = min(REQUEST_SLEEP_S * (2 ** (attempt - 1)), 8.0)
+            time.sleep(sleep)
     raise RuntimeError("Failed after retries.")
 
 def places_nearby_all_pages(lat: float, lon: float, radius_m: int, place_type: str) -> list[Dict]:
     collected = []
     params = {"key": API_KEY, "location": f"{lat},{lon}", "radius": radius_m, "type": place_type}
-    data = safe_request(NEARBY_URL, params)
-    results = data.get("results", []); collected.extend(results)
-    while True:
-        next_token = data.get("next_page_token")
-        if not next_token: break
-        time.sleep(PAGE_TOKEN_WAIT_S)
-        params2 = {"key": API_KEY, "pagetoken": next_token}
-        data = safe_request(NEARBY_URL, params2)
-        results = data.get("results", []); collected.extend(results)
+    
+    try:
+        data = safe_request(NEARBY_URL, params)
+        
+        # Check if data is actually a dict
+        if not isinstance(data, dict):
+            print(f"[error] API response is not a dict: {type(data)}, value: {str(data)[:200]}")
+            return []
+        
+        # Check API response status (legacy API uses "status" field)
+        status = data.get("status")
+        
+        # Debug first request
+        if not hasattr(places_nearby_all_pages, '_debug_printed'):
+            print(f"[debug] API response status: {status}")
+            print(f"[debug] API response keys: {list(data.keys())[:10]}")
+            places_nearby_all_pages._debug_printed = True
+        
+        if status == "ZERO_RESULTS":
+            return []
+        elif status == "OK":
+            pass  # Continue processing
+        else:
+            # Other error statuses (INVALID_REQUEST, OVER_QUERY_LIMIT, etc.)
+            error_msg = data.get("error_message", "Unknown error")
+            if status == "INVALID_REQUEST":
+                raise RuntimeError(f"Invalid request parameters: {error_msg}")
+            elif status == "OVER_QUERY_LIMIT":
+                raise RuntimeError(f"API quota exceeded: {error_msg}")
+            else:
+                raise RuntimeError(f"Google Places API error ({status}): {error_msg}")
+            # Note: REQUEST_DENIED is already handled in safe_request and will raise there
+        
+        results = data.get("results", [])
+        if not isinstance(results, list):
+            print(f"[warn] API returned non-list results: {type(results)}, value: {str(results)[:200]}")
+            return []
+        collected.extend(results)
+        
+        while True:
+            next_token = data.get("next_page_token")
+            if not next_token: break
+            time.sleep(PAGE_TOKEN_WAIT_S)
+            params2 = {"key": API_KEY, "pagetoken": next_token}
+            data = safe_request(NEARBY_URL, params2)
+            if not isinstance(data, dict):
+                break
+            # Check status on subsequent pages too
+            if data.get("status") != "OK":
+                break
+            results = data.get("results", [])
+            if isinstance(results, list):
+                collected.extend(results)
+            else:
+                break
+    except RuntimeError:  # Re-raise configuration errors (API not enabled, expired key, etc.)
+        raise
+    except Exception as e:
+        print(f"[error] Failed to search nearby places: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
+        return []
+    
     return collected
 
 def normalize_base_record(r: Dict, source_lat: float, source_lon: float, grid_id: int) -> Dict:
@@ -673,7 +797,7 @@ def extend_cuisine_offline(out_path: Optional[pathlib.Path] = None, inplace: boo
             print(f"[info] Backed up original details to {backup}")
         out_file = DETAILS_CSV
     else:
-        out_file = out_path or (OUTDIR / ("london_restaurant_details.extended.csv" if not from_base else "london_restaurant_details.extended_full.csv"))
+        out_file = out_path or (OUTDIR / (f"{CITY_NAME}_restaurant_details.extended.csv" if not from_base else f"{CITY_NAME}_restaurant_details.extended_full.csv"))
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
     with out_file.open("w", newline="", encoding="utf-8") as f:
@@ -684,7 +808,7 @@ def extend_cuisine_offline(out_path: Optional[pathlib.Path] = None, inplace: boo
     print(f"[done] Extended cuisine/brand computed for {len(rows)} places ({changes} updated).")
     print(f"[info] Output written to: {out_file.resolve()}")
 
-# ---------------------- Visualization ---------------------- #
+# ---------------------- Visualisation ---------------------- #
 # read value counts for a column in details CSV
 def _value_counts_from_details(column: str, exclude_unknown: bool = True, min_count: int = 0) -> Tuple[List[str], List[int]]:
     if not DETAILS_CSV.exists():
@@ -885,8 +1009,26 @@ def main():
         if STOP: break
         lat, lon = grid[i]
         print(f"[info] ({i+1}/{total_points}) Nearby lat={lat:.5f}, lon={lon:.5f}")
+        
+        # Debug first request to see what API returns
+        if i == start_idx and start_idx == 0:
+            print(f"[debug] Testing API connection with first request...")
+        
         try:
             results = places_nearby_all_pages(lat, lon, RADIUS_M, PLACE_TYPE)
+            
+            # Debug first request to show results
+            if i == start_idx and start_idx == 0:
+                print(f"[debug] First API request returned {len(results)} results")
+                if len(results) == 0:
+                    print(f"[debug] Checking API response status...")
+        except RuntimeError as e:
+            # RuntimeError indicates a configuration issue that won't resolve by retrying
+            # (e.g., API not enabled, invalid API key, quota exceeded)
+            print(f"\n[error] Fatal error at grid {i}: {e}")
+            print("[error] Stopping collection. Please fix the issue and try again.\n")
+            save_progress(i, total_points)
+            sys.exit(1)
         except Exception as e:
             print(f"[warn] Nearby failed at grid {i}: {e}")
             save_progress(i, total_points); time.sleep(1.0); continue
@@ -905,13 +1047,20 @@ def main():
             append_base_records(new_base_rows)
             print(f"[info] Added {len(new_base_rows)} new base places (total {len(seen_place_ids)})")
         else:
-            print("[info] No new base places from this grid point.]")
+            if len(results) > 0:
+                print(f"[info] Found {len(results)} places but all were duplicates")
+            else:
+                print("[info] No new base places from this grid point]")
 
         # Enrich
         for pid in new_ids:
             if STOP: break
             try:
                 det = get_place_details(pid)
+            except RuntimeError as e:
+                # Configuration errors (expired key, API not enabled, etc.) should fail immediately
+                print(f"[error] Details API failed with configuration error: {e}")
+                raise
             except Exception as e:
                 print(f"[warn] Details failed for {pid}: {e}")
                 det = None
@@ -961,11 +1110,33 @@ def main():
 
         save_progress(i, total_points)
         time.sleep(REQUEST_SLEEP_S)
+    
 
     print("[done] Collection + enrichment complete.")
-    print("Base CSV:", CSV_PATH.resolve())
-    print("Details CSV:", DETAILS_CSV.resolve())
-    print("Reviews CSV:", REVIEWS_CSV.resolve())
+    total_collected = len(seen_place_ids)
+    if total_collected == 0:
+        print("[warn] No restaurants were collected. This might indicate:")
+        print("  - Google Places API is not enabled or API key is invalid")
+        print("  - The bounding box area has no restaurants")
+        print("  - API quota/billing issues")
+        print("  Check your .env file and Google Cloud Console for API settings")
+    else:
+        print(f"[info] Total restaurants collected: {total_collected}")
+    
+    if CSV_PATH.exists():
+        print("Base CSV:", CSV_PATH.resolve())
+    else:
+        print("Base CSV: Not created (no data collected)")
+    
+    if DETAILS_CSV.exists():
+        print("Details CSV:", DETAILS_CSV.resolve())
+    else:
+        print("Details CSV: Not created (no data collected)")
+    
+    if REVIEWS_CSV.exists():
+        print("Reviews CSV:", REVIEWS_CSV.resolve())
+    else:
+        print("Reviews CSV: Not created (no data collected)")
 # CLI entry for offline extended cuisine enrichment
 if __name__ == "__main__":
     if "--extend-cuisine" in sys.argv:

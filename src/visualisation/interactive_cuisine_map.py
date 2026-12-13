@@ -3,11 +3,9 @@ import json
 import os
 import sys
 import argparse
-import geopandas as gpd
-from shapely.geometry import Point
 
 # Determine the project root based on this script's location
-# Script is in src/visualization/
+# Script is in src/visualisation/
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 DEFAULT_INPUT_DIR = os.path.join(PROJECT_ROOT, "data", "processed")
@@ -16,6 +14,7 @@ DEFAULT_DATA_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
 
 # City-specific currency mapping
 CITY_CURRENCIES = {
+    "adelaide": "$",
     # US cities
     "new_york": "$",
     "san_francisco": "$",
@@ -37,14 +36,13 @@ def get_args():
     parser = argparse.ArgumentParser(description="Create interactive cuisine map")
     parser.add_argument("--input-dir", type=str, default=DEFAULT_INPUT_DIR, help="Input directory")
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR, help="Output directory")
-    parser.add_argument("--city-name", type=str, default="london", help="City name")
-    parser.add_argument("--boroughs-file", type=str, default=None, help="Path to boroughs geojson (auto-detected if not provided)")
+    parser.add_argument("--city-name", type=str, default="adelaide", help="City name")
+    parser.add_argument("--boroughs-file", type=str, default=None, help="Path to boroughs geojson (auto-detected from city name if not provided; suburbs are extracted from vicinity regardless)")
     return parser.parse_known_args()[0]
 
 args = get_args()
 
 INPUT_FILE = os.path.join(args.input_dir, f"{args.city_name}_hype_adjusted_ratings.csv")
-
 # Auto-detect borough file based on city name if not explicitly provided
 if args.boroughs_file is None:
     # Try city-specific borough file (e.g., newyork_boroughs.geojson for new_york)
@@ -61,6 +59,8 @@ else:
 # Get currency symbol for the city
 currency_symbol = CITY_CURRENCIES.get(args.city_name.lower(), DEFAULT_CURRENCY)
 OUTPUT_FILE = os.path.join(args.output_dir, f"{args.city_name}_restaurants_interactive.html")
+# Path for GitHub Pages docs site (served as docs/index.html)
+DOCS_INDEX_FILE = os.path.join(PROJECT_ROOT, "docs", "index.html")
 
 # Check if input file exists, if not try sample or fail
 if not os.path.exists(INPUT_FILE):
@@ -80,49 +80,118 @@ if 'df' not in locals():
 # Filter valid coordinates
 df = df.dropna(subset=["lat", "lon"])
 
-# --- SPATIAL JOIN FOR BOROUGHS ---
+# --- EXTRACT SUBURBS FROM VICINITY FIELD ---
+print("Extracting suburbs from vicinity...")
+suburb_centers = {}
+
+# --- ASSIGN BOROUGHS FROM GEOJSON (optional) ---
+# Boroughs are assigned with a small stdlib GeoJSON point-in-polygon check
+# instead of geopandas/shapely, so the map keeps working for cities with a
+# boroughs file (e.g. new_york_boroughs.geojson) without those dependencies.
+# Cities without such a file (e.g. adelaide) simply skip the borough filter
+# and rely on the suburb extracted from vicinity above.
 print("Assigning boroughs...")
 borough_centers = {}
 all_borough_names = []
+df['borough'] = "Unknown"
 try:
     if BOROUGH_FILE is None:
         raise FileNotFoundError("No borough file specified")
-    boroughs = gpd.read_file(BOROUGH_FILE)
-    # Ensure CRS matches (assuming WGS84 for lat/lon)
-    if boroughs.crs is None:
-        boroughs.set_crs(epsg=4326, inplace=True)
-    
-    # Calculate centroids for zooming
-    # Reproject to a projected CRS for accurate centroid calculation if needed, 
-    # but for simple zooming WGS84 centroid is usually fine enough for this scale.
-    for _, row in boroughs.iterrows():
-        if row.geometry:
-            c = row.geometry.centroid
-            # Use 'name' as it hasn't been renamed to 'borough_name' yet
-            borough_centers[row['name']] = [c.y, c.x]
+    with open(BOROUGH_FILE, encoding="utf-8") as fh:
+        boroughs_geojson = json.load(fh)
+
+    def _polygons(geometry):
+        # Normalize Polygon/MultiPolygon coordinates to a list of polygons,
+        # where each polygon is a list of rings (outer ring first, then holes).
+        if not geometry:
+            return []
+        coords = geometry.get("coordinates") or []
+        gtype = geometry.get("type")
+        if gtype == "Polygon":
+            return [coords]
+        if gtype == "MultiPolygon":
+            return list(coords)
+        return []
+
+    def _ring_contains(ring, x, y):
+        # Ray-casting test for a single ring; coordinates are [lon, lat].
+        inside = False
+        if len(ring) < 3:
+            return False
+        j = len(ring) - 1
+        for i in range(len(ring)):
+            xi, yi = ring[i][0], ring[i][1]
+            xj, yj = ring[j][0], ring[j][1]
+            if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                inside = not inside
+            j = i
+        return inside
+
+    def _polygon_contains(polygon, x, y):
+        if not polygon or not _ring_contains(polygon[0], x, y):
+            return False
+        # Exclude points inside holes.
+        return not any(_ring_contains(hole, x, y) for hole in polygon[1:])
+
+    borough_polygons = []  # (name, bbox, polygons); bbox = (min_lon, min_lat, max_lon, max_lat)
+    for feature in boroughs_geojson.get("features") or []:
+        props = feature.get("properties") or {}
+        name = props.get("name") or props.get("borough_name")
+        polygons = _polygons(feature.get("geometry"))
+        if not name or not polygons:
+            continue
+        lons = [pt[0] for poly in polygons for ring in poly[:1] for pt in ring]
+        lats = [pt[1] for poly in polygons for ring in poly[:1] for pt in ring]
+        if not lons or not lats:
+            continue
+        bbox = (min(lons), min(lats), max(lons), max(lats))
+        borough_polygons.append((str(name), bbox, polygons))
+        # Bbox centre is a good enough fly-to target for a borough.
+        borough_centers[str(name)] = [(bbox[1] + bbox[3]) / 2.0, (bbox[0] + bbox[2]) / 2.0]
 
     # Keep a complete list of borough names for the UI dropdown (even if
     # no restaurants are currently assigned to that borough).
-    all_borough_names = sorted([str(k) for k in borough_centers.keys() if str(k) and str(k) != "Unknown"])
+    all_borough_names = sorted(borough_centers.keys())
 
-    # Create GeoDataFrame for restaurants
-    geometry = [Point(xy) for xy in zip(df.lon, df.lat)]
-    gdf_restaurants = gpd.GeoDataFrame(df, geometry=geometry, crs="EPSG:4326")
-    
-    # Spatial Join
-    # Rename borough 'name' to avoid conflict
-    boroughs = boroughs.rename(columns={'name': 'borough_name'})
-    
-    # Perform join
-    joined = gpd.sjoin(gdf_restaurants, boroughs[['borough_name', 'geometry']], how="left", predicate="within")
-    
-    # Assign back to df
-    df['borough'] = joined['borough_name'].fillna("Unknown")
+    def _borough_for(lon, lat):
+        for name, (min_lon, min_lat, max_lon, max_lat), polygons in borough_polygons:
+            if not (min_lon <= lon <= max_lon and min_lat <= lat <= max_lat):
+                continue
+            if any(_polygon_contains(poly, lon, lat) for poly in polygons):
+                return name
+        return "Unknown"
+
+    df['borough'] = [_borough_for(float(lon), float(lat)) for lon, lat in zip(df["lon"], df["lat"])]
     print("Borough assignment complete.")
 except Exception as e:
     print(f"Warning: Could not assign boroughs ({e}). Defaulting to 'Unknown'.")
     df['borough'] = "Unknown"
+    borough_centers = {}
     all_borough_names = []
+
+# Extract suburb from vicinity field (format: "address, suburb")
+def extract_suburb(vicinity):
+    if pd.isna(vicinity) or not vicinity:
+        return "Unknown"
+    vicinity_str = str(vicinity)
+    if ',' in vicinity_str:
+        # Extract the part after the last comma
+        suburb = vicinity_str.split(',')[-1].strip()
+        return suburb if suburb else "Unknown"
+    return "Unknown"
+
+df['suburb'] = df['vicinity'].apply(extract_suburb)
+
+# Get unique suburbs
+all_suburb_names = sorted([s for s in df['suburb'].unique() if s and s != "Unknown"])
+
+print(f"Suburb extraction complete. Found {len(all_suburb_names)} unique suburbs.")
+
+# Mean position per suburb, used to fly to a suburb when it is selected.
+suburb_centers = {
+    str(suburb): [float(group["lat"].mean()), float(group["lon"].mean())]
+    for suburb, group in df[df['suburb'] != "Unknown"].groupby("suburb")
+}
 
 # Track if boroughs are available for UI
 has_boroughs = len(all_borough_names) > 0
@@ -141,11 +210,11 @@ df["cuisine"] = df["cuisine"].fillna("Unknown").apply(format_cuisine_name)
 # Use all identified cuisines (no grouping into 'Other')
 df["cuisine_group"] = df["cuisine"]
 
-# Chain vs independent (expected in analyzed CSV; fallback to 0=independent if missing)
+# Chain vs independent (expected in analysed CSV; fallback to 0=independent if missing)
 if "is_chain" not in df.columns:
     df["is_chain"] = 0
 
-# Bounds for initial map view (ensure categories outside central London still appear)
+# Bounds for initial map view (ensure categories outside central Adelaide still appear)
 data_bounds = [
     [float(df["lat"].min()), float(df["lon"].min())],
     [float(df["lat"].max()), float(df["lon"].max())],
@@ -166,8 +235,11 @@ for _, row in df.iterrows():
             "price": int(row["price_level"]) if pd.notnull(row["price_level"]) else 1,
             "vicinity": str(row["vicinity"]).replace('"', ''),
             "hype_residual": round(float(row["hype_residual"]), 2) if pd.notnull(row.get("hype_residual")) else 0.0,
+            "suburb": str(row["suburb"]),
             "borough": str(row["borough"]),
             "is_chain": int(row["is_chain"]) if pd.notnull(row.get("is_chain")) else 0,
+            "is_gem": int(row.get("is_gem")) if "is_gem" in df.columns and pd.notnull(row.get("is_gem")) else 0,
+            "gem_score": float(row.get("gem_score")) if "gem_score" in df.columns and pd.notnull(row.get("gem_score")) else 0.0,
             "place_id": str(row["place_id"]) if pd.notnull(row.get("place_id")) else "",
             "website": str(row["website"]) if pd.notnull(row.get("website")) and str(row.get("website")) != "nan" else "",
         }
@@ -514,6 +586,20 @@ html_content = f"""
             margin-left: 5px;
         }}
 
+        /* Gem marker (diamond) */
+        .gem-marker {{
+            background: transparent;
+            border: none;
+        }}
+        .gem-marker-inner {{
+            width: 18px;
+            height: 18px;
+            border-radius: 4px;
+            transform: rotate(45deg);
+            box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+            border: 2px solid #111;
+        }}
+
         @media (max-width: 768px) {{
             #sidebar {{ transform: translateX(-110%); width: 85%; left: 0; top: 0; bottom: 0; border-radius: 0; }}
             #sidebar.open {{ transform: translateX(0); }}
@@ -545,7 +631,7 @@ html_content = f"""
             <div class="step-icon">🔍</div>
             <div>
                 <strong>Filter & Search</strong>
-                <p style="margin: 5px 0 0 0; color: #666; font-size: 13px;">Use the sidebar to filter by borough, cuisine, price, rating, or search for a specific restaurant name.</p>
+                <p style="margin: 5px 0 0 0; color: #666; font-size: 13px;">Use the sidebar to filter by suburb or borough, cuisine, price, rating, or search for a specific restaurant name.</p>
             </div>
         </div>
 
@@ -565,7 +651,7 @@ html_content = f"""
     <div class="control-section">
         <h1>{args.city_name.replace("_", " ").title()} Food Map</h1>
         <div style="font-size: 11px; color: #999; margin-top: 4px;">
-            Built by <a href="https://laurenleek.eu" target="_blank" style="color: #666; text-decoration: none; font-weight: 500;">Lauren Leek</a>
+            Created by <a href="https://www.ysouilmi.com/" target="_blank" style="color: #666; text-decoration: none; font-weight: 500;">Yassine Souilmi</a> using modified code from <a href="https://laurenleek.eu" target="_blank" style="color: #666; text-decoration: none; font-weight: 500;">Lauren Leek</a>
         </div>
     </div>
 
@@ -588,6 +674,13 @@ html_content = f"""
             <div class="toggle-switch"></div>
         </label>
         
+        <div style="margin-bottom: 15px;">
+            <label style="display:block; font-size:12px; font-weight:500; margin-bottom:5px;">Suburb</label>
+            <select id="suburbSelect" onchange="onSuburbChange()">
+                <option value="All">All Suburbs</option>
+            </select>
+        </div>
+
         {'''<div style="margin-bottom: 15px;">
             <label style="display:block; font-size:12px; font-weight:500; margin-bottom:5px;">Borough</label>
             <select id="boroughSelect" onchange="onBoroughChange()">
@@ -642,6 +735,15 @@ html_content = f"""
     <div class="stats" id="stats">
         <strong>0</strong> restaurants visible
     </div>
+
+    <div style="font-size: 10px; color: #999; margin-top: 20px; padding-top: 15px; border-top: 1px solid #eee; text-align: center;">
+        <div style="margin-bottom: 5px;">
+            License: <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" style="color: #666; text-decoration: underline;">CC BY-NC-SA 4.0</a>
+        </div>
+        <div style="font-size: 9px; color: #bbb;">
+            Original code: <a href="https://laurenleek.eu" target="_blank" style="color: #999; text-decoration: underline;">MIT License</a>
+        </div>
+    </div>
 </div>
 
 <div id="map"></div>
@@ -649,16 +751,19 @@ html_content = f"""
 <script>
     // --- Data ---
     var restaurants = {json.dumps(data_list)};
+    var suburbCenters = {json.dumps(suburb_centers)};
+    var allSuburbs = {json.dumps(all_suburb_names)};
     var boroughCenters = {json.dumps(borough_centers)};
     var allBoroughs = {json.dumps(all_borough_names)};
     var dataBounds = {json.dumps(data_bounds)};
     
     // --- State ---
     var activePrices = [1, 2, 3, 4];
+    var hasGemFlag = restaurants.some(function(r) {{ return r.is_gem === 1; }});
     var activeCuisines = new Set();
     
     // --- Map Init ---
-    var map = L.map('map', {{preferCanvas: true, zoomControl: false}}).setView([51.5074, -0.1278], 12);
+    var map = L.map('map', {{preferCanvas: true, zoomControl: false}}).setView([-34.9105, 138.5633], 12);
     
     // Move zoom control to top right
     L.control.zoom({{ position: 'topright' }}).addTo(map);
@@ -669,11 +774,11 @@ html_content = f"""
         maxZoom: 20
     }}).addTo(map);
 
-    // Ensure the initial view includes all points (important when data contains areas outside central London)
+    // Ensure the initial view includes all points (important when data contains areas outside central Adelaide)
     try {{
         map.fitBounds(dataBounds, {{ padding: [30, 30] }});
     }} catch (e) {{
-        // Fallback to default London view if bounds are invalid
+        // Fallback to default Adelaide view if bounds are invalid
     }}
 
     var markersLayer = L.layerGroup().addTo(map);
@@ -689,25 +794,31 @@ html_content = f"""
     
     // Fixed colors for key cuisines to ensure consistency
     var fixedColors = {{
-        "Pub": "#d62828",       // Red
-        "British": "#003049",   // Dark Blue
-        "Italian": "#2a9d8f",   // Teal
-        "Indian": "#e9c46a",    // Yellow
-        "Chinese": "#f4a261",   // Orange
-        "Japanese": "#9b5de5",  // Purple
-        "French": "#00bbf9",    // Light Blue
-        "American": "#333333",  // Dark Grey
-        "Cafe": "#bc6c25",      // Brown
-        "Coffee": "#bc6c25",    // Brown
-        "Pizza": "#e76f51",     // Burnt Orange
-        "Burger": "#8d99ae",    // Grey Blue
-        "Thai": "#06d6a0",      // Green
-        "Turkish": "#ef476f",   // Pink
-        "Middle Eastern": "#dda15e" // Tan
+        "Pub": "#d62828",          // Red
+        "British": "#003049",      // Dark Blue
+        "Italian": "#2a9d8f",      // Teal
+        "Indian": "#e9c46a",       // Yellow
+        "Chinese": "#f4a261",      // Orange
+        "Japanese": "#9b5de5",     // Purple
+        "French": "#00bbf9",       // Light Blue
+        "American": "#333333",     // Dark Grey
+        "Cafe": "#bc6c25",         // Brown
+        "Coffee": "#bc6c25",       // Brown
+        "Pizza": "#e76f51",        // Burnt Orange
+        "Burger": "#8d99ae",       // Grey Blue
+        "Thai": "#06d6a0",         // Green
+        "Turkish": "#ef476f",      // Pink
+        "Middle Eastern": "#dda15e", // Tan
+        "Unknown": "#999999"       // Neutral grey for unknown cuisine
     }};
     
     var cuisineColors = {{}};
     var uniqueCuisines = [...new Set(restaurants.map(r => r.cuisine_group))].sort();
+    // Populate suburb dropdown from the restaurant data (all suburbs),
+    // extracted from the vicinity field.
+    var uniqueSuburbs = (allSuburbs && allSuburbs.length)
+        ? [...allSuburbs]
+        : [...new Set(restaurants.map(r => r.suburb))].sort();
     // Populate borough dropdown from the GeoJSON list (all boroughs),
     // but fall back to restaurant-derived boroughs if GeoJSON load failed.
     var uniqueBoroughs = (allBoroughs && allBoroughs.length)
@@ -743,6 +854,15 @@ html_content = f"""
         opt.value = c;
         opt.innerHTML = c;
         select.appendChild(opt);
+    }});
+
+    var suburbSelect = document.getElementById('suburbSelect');
+    uniqueSuburbs.forEach(s => {{
+        if (s === "Unknown") return;
+        var opt = document.createElement('option');
+        opt.value = s;
+        opt.innerHTML = s;
+        suburbSelect.appendChild(opt);
     }});
 
     activeCuisines = new Set(uniqueCuisines);
@@ -849,8 +969,26 @@ html_content = f"""
         modal.style.display = modal.style.display === 'flex' ? 'none' : 'flex';
     }}
 
+    function onSuburbChange() {{
+        var s = document.getElementById('suburbSelect').value;
+        if (s !== "All" && suburbCenters[s]) {{
+            // Fly to suburb centroid
+            // Zoom level 13 is usually good for a suburb view
+            map.flyTo(suburbCenters[s], 13, {{
+                animate: true,
+                duration: 1.5
+            }});
+        }} else if (s === "All") {{
+            // Reset to the initial view covering all points
+            try {{ map.fitBounds(dataBounds, {{ padding: [30, 30] }}); }} catch (e) {{}}
+        }}
+        updateMap();
+    }}
+
     function onBoroughChange() {{
-        var b = document.getElementById('boroughSelect').value;
+        var boroughEl = document.getElementById('boroughSelect');
+        if (!boroughEl) return;
+        var b = boroughEl.value;
         if (b !== "All" && boroughCenters[b]) {{
             // Fly to borough centroid
             // Zoom level 13 is usually good for a borough view
@@ -859,11 +997,8 @@ html_content = f"""
                 duration: 1.5
             }});
         }} else if (b === "All") {{
-            // Reset to London view
-            map.flyTo([51.5074, -0.1278], 11, {{
-                animate: true,
-                duration: 1.5
-            }});
+            // Reset to the initial view covering all points
+            try {{ map.fitBounds(dataBounds, {{ padding: [30, 30] }}); }} catch (e) {{}}
         }}
         updateMap();
     }}
@@ -880,6 +1015,7 @@ html_content = f"""
 
     function updateMap() {{
         var selectedCuisine = document.getElementById('cuisineSelect').value;
+        var selectedSuburb = document.getElementById('suburbSelect').value;
         var boroughEl = document.getElementById('boroughSelect');
         var selectedBorough = boroughEl ? boroughEl.value : "All";
         var minRating = parseFloat(document.getElementById('ratingRange').value);
@@ -903,8 +1039,11 @@ html_content = f"""
             }}
 
             if (showUnderrated) {{
-                // If toggle is ON, only show positive hype residuals
-                if (r.hype_residual <= 0.1) return;
+                if (hasGemFlag) {{
+                    if (r.is_gem !== 1) return;
+                }} else {{
+                    if (r.hype_residual <= 0.05) return;
+                }}
             }}
 
             if (selectedCuisine !== "All") {{
@@ -912,6 +1051,7 @@ html_content = f"""
             }} else {{
                 if (!activeCuisines.has(r.cuisine_group)) return;
             }}
+            if (selectedSuburb !== "All" && r.suburb !== selectedSuburb) return;
             if (selectedBorough !== "All" && r.borough !== selectedBorough) return;
             if (r.rating < minRating) return;
             if (r.reviews < minReviews) return;
@@ -920,30 +1060,37 @@ html_content = f"""
             
             count++;
             
-            var color;
+            var isGem = (r.is_gem === 1);
+            var color = cuisineColors[r.cuisine_group] || "#333";
             var radius = 6;
-            
-            if (showUnderrated) {{
-                color = getHypeColor(r.hype_residual);
-                // Make highly underrated spots slightly larger
-                if (r.hype_residual > 0.5) radius = 8;
+
+            var marker;
+            if (isGem) {{
+                // Use a diamond-shaped marker for gems
+                var iconHtml = '<div class=\"gem-marker-inner\" style=\"background:' + color + ';\"></div>';
+                marker = L.marker([r.lat, r.lon], {{
+                    icon: L.divIcon({{
+                        className: 'gem-marker',
+                        html: iconHtml,
+                        iconSize: [20, 20],
+                        iconAnchor: [10, 10]
+                    }})
+                }});
             }} else {{
-                color = cuisineColors[r.cuisine_group] || "#333";
+                marker = L.circleMarker([r.lat, r.lon], {{
+                    radius: radius,
+                    fillColor: color,
+                    color: "white",
+                    weight: 1,
+                    opacity: 1,
+                    fillOpacity: 0.9
+                }});
             }}
-            
-            var marker = L.circleMarker([r.lat, r.lon], {{
-                radius: radius,
-                fillColor: color,
-                color: "white",
-                weight: 1,
-                opacity: 1,
-                fillOpacity: 0.85
-            }});
             
             var priceStr = r.price > 0 ? '{currency_symbol}'.repeat(r.price) : '?';
             var hypeBadge = "";
-            if (r.hype_residual > 0.2) {{
-                hypeBadge = `<span class="underrated-badge" title="Actual rating is ${{r.hype_residual}} higher than expected">Underrated +${{r.hype_residual}}</span>`;
+            if (isGem || r.hype_residual > 0.1) {{
+                hypeBadge = `<span class="underrated-badge" title="Model thinks this place is underrated by about ${{r.hype_residual}} stars">💎 +${{r.hype_residual}}</span>`;
             }}
             
             var mapsUrl = r.place_id
@@ -996,10 +1143,16 @@ html_content = f"""
 </html>
 """
 
-# Ensure output directory exists
+# Ensure output and docs directories exist
 os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
+os.makedirs(os.path.dirname(DOCS_INDEX_FILE), exist_ok=True)
 
+# Write main HTML output
 with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
     f.write(html_content)
 
-print(f"Done! Map saved to {OUTPUT_FILE}")
+# Also write to docs/index.html for GitHub Pages hosting
+with open(DOCS_INDEX_FILE, "w", encoding="utf-8") as f:
+    f.write(html_content)
+
+print(f"Done! Map saved to {OUTPUT_FILE} and {DOCS_INDEX_FILE}")

@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 .env
 .venv
+pixi.lock
+.pixi/
 env/
 venv/
 
@@ -14,6 +16,7 @@ data/raw/*
 data/processed/*
 output/*
 !output/*_restaurants_interactive.html
+!output/robots.txt
 
 # Local backups (don’t commit)
 data/sample/*.bak.csv
