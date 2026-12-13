@@ -12,6 +12,23 @@ DEFAULT_INPUT_DIR = os.path.join(PROJECT_ROOT, "data", "processed")
 DEFAULT_OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
 DEFAULT_DATA_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
 
+# City-specific currency mapping
+CITY_CURRENCIES = {
+    "adelaide": "$",
+    # US cities
+    "new_york": "$",
+    "san_francisco": "$",
+    "los_angeles": "$",
+    "miami": "$",
+    "chicago": "$",
+    # UK cities
+    "london": "£",
+    # Euro cities
+    "amsterdam": "€",
+    "dublin": "€",
+}
+DEFAULT_CURRENCY = "£"
+
 # ============================================================
 # 1. LOAD AND PREPARE DATA
 # ============================================================
@@ -20,12 +37,27 @@ def get_args():
     parser.add_argument("--input-dir", type=str, default=DEFAULT_INPUT_DIR, help="Input directory")
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR, help="Output directory")
     parser.add_argument("--city-name", type=str, default="adelaide", help="City name")
-    parser.add_argument("--boroughs-file", type=str, default=os.path.join(DEFAULT_DATA_DIR, "adelaide_boroughs.geojson"), help="Path to boroughs geojson (deprecated, suburbs now extracted from vicinity)")
+    parser.add_argument("--boroughs-file", type=str, default=None, help="Path to boroughs geojson (auto-detected from city name if not provided; suburbs are extracted from vicinity regardless)")
     return parser.parse_known_args()[0]
 
 args = get_args()
 
 INPUT_FILE = os.path.join(args.input_dir, f"{args.city_name}_hype_adjusted_ratings.csv")
+# Auto-detect borough file based on city name if not explicitly provided
+if args.boroughs_file is None:
+    # Try city-specific borough file (e.g., newyork_boroughs.geojson for new_york)
+    city_borough_file = os.path.join(DEFAULT_DATA_DIR, f"{args.city_name}_boroughs.geojson")
+    if os.path.exists(city_borough_file):
+        BOROUGH_FILE = city_borough_file
+        print(f"Using borough file: {city_borough_file}")
+    else:
+        BOROUGH_FILE = None
+        print(f"No borough file found for {args.city_name}, skipping borough overlay")
+else:
+    BOROUGH_FILE = args.boroughs_file
+
+# Get currency symbol for the city
+currency_symbol = CITY_CURRENCIES.get(args.city_name.lower(), DEFAULT_CURRENCY)
 OUTPUT_FILE = os.path.join(args.output_dir, f"{args.city_name}_restaurants_interactive.html")
 # Path for GitHub Pages docs site (served as docs/index.html)
 DOCS_INDEX_FILE = os.path.join(PROJECT_ROOT, "docs", "index.html")
@@ -52,6 +84,91 @@ df = df.dropna(subset=["lat", "lon"])
 print("Extracting suburbs from vicinity...")
 suburb_centers = {}
 
+# --- ASSIGN BOROUGHS FROM GEOJSON (optional) ---
+# Boroughs are assigned with a small stdlib GeoJSON point-in-polygon check
+# instead of geopandas/shapely, so the map keeps working for cities with a
+# boroughs file (e.g. new_york_boroughs.geojson) without those dependencies.
+# Cities without such a file (e.g. adelaide) simply skip the borough filter
+# and rely on the suburb extracted from vicinity above.
+print("Assigning boroughs...")
+borough_centers = {}
+all_borough_names = []
+df['borough'] = "Unknown"
+try:
+    if BOROUGH_FILE is None:
+        raise FileNotFoundError("No borough file specified")
+    with open(BOROUGH_FILE, encoding="utf-8") as fh:
+        boroughs_geojson = json.load(fh)
+
+    def _polygons(geometry):
+        # Normalize Polygon/MultiPolygon coordinates to a list of polygons,
+        # where each polygon is a list of rings (outer ring first, then holes).
+        if not geometry:
+            return []
+        coords = geometry.get("coordinates") or []
+        gtype = geometry.get("type")
+        if gtype == "Polygon":
+            return [coords]
+        if gtype == "MultiPolygon":
+            return list(coords)
+        return []
+
+    def _ring_contains(ring, x, y):
+        # Ray-casting test for a single ring; coordinates are [lon, lat].
+        inside = False
+        if len(ring) < 3:
+            return False
+        j = len(ring) - 1
+        for i in range(len(ring)):
+            xi, yi = ring[i][0], ring[i][1]
+            xj, yj = ring[j][0], ring[j][1]
+            if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                inside = not inside
+            j = i
+        return inside
+
+    def _polygon_contains(polygon, x, y):
+        if not polygon or not _ring_contains(polygon[0], x, y):
+            return False
+        # Exclude points inside holes.
+        return not any(_ring_contains(hole, x, y) for hole in polygon[1:])
+
+    borough_polygons = []  # (name, bbox, polygons); bbox = (min_lon, min_lat, max_lon, max_lat)
+    for feature in boroughs_geojson.get("features") or []:
+        props = feature.get("properties") or {}
+        name = props.get("name") or props.get("borough_name")
+        polygons = _polygons(feature.get("geometry"))
+        if not name or not polygons:
+            continue
+        lons = [pt[0] for poly in polygons for ring in poly[:1] for pt in ring]
+        lats = [pt[1] for poly in polygons for ring in poly[:1] for pt in ring]
+        if not lons or not lats:
+            continue
+        bbox = (min(lons), min(lats), max(lons), max(lats))
+        borough_polygons.append((str(name), bbox, polygons))
+        # Bbox centre is a good enough fly-to target for a borough.
+        borough_centers[str(name)] = [(bbox[1] + bbox[3]) / 2.0, (bbox[0] + bbox[2]) / 2.0]
+
+    # Keep a complete list of borough names for the UI dropdown (even if
+    # no restaurants are currently assigned to that borough).
+    all_borough_names = sorted(borough_centers.keys())
+
+    def _borough_for(lon, lat):
+        for name, (min_lon, min_lat, max_lon, max_lat), polygons in borough_polygons:
+            if not (min_lon <= lon <= max_lon and min_lat <= lat <= max_lat):
+                continue
+            if any(_polygon_contains(poly, lon, lat) for poly in polygons):
+                return name
+        return "Unknown"
+
+    df['borough'] = [_borough_for(float(lon), float(lat)) for lon, lat in zip(df["lon"], df["lat"])]
+    print("Borough assignment complete.")
+except Exception as e:
+    print(f"Warning: Could not assign boroughs ({e}). Defaulting to 'Unknown'.")
+    df['borough'] = "Unknown"
+    borough_centers = {}
+    all_borough_names = []
+
 # Extract suburb from vicinity field (format: "address, suburb")
 def extract_suburb(vicinity):
     if pd.isna(vicinity) or not vicinity:
@@ -69,6 +186,15 @@ df['suburb'] = df['vicinity'].apply(extract_suburb)
 all_suburb_names = sorted([s for s in df['suburb'].unique() if s and s != "Unknown"])
 
 print(f"Suburb extraction complete. Found {len(all_suburb_names)} unique suburbs.")
+
+# Mean position per suburb, used to fly to a suburb when it is selected.
+suburb_centers = {
+    str(suburb): [float(group["lat"].mean()), float(group["lon"].mean())]
+    for suburb, group in df[df['suburb'] != "Unknown"].groupby("suburb")
+}
+
+# Track if boroughs are available for UI
+has_boroughs = len(all_borough_names) > 0
 
 # Normalize cuisine column
 def format_cuisine_name(c):
@@ -110,9 +236,12 @@ for _, row in df.iterrows():
             "vicinity": str(row["vicinity"]).replace('"', ''),
             "hype_residual": round(float(row["hype_residual"]), 2) if pd.notnull(row.get("hype_residual")) else 0.0,
             "suburb": str(row["suburb"]),
+            "borough": str(row["borough"]),
             "is_chain": int(row["is_chain"]) if pd.notnull(row.get("is_chain")) else 0,
             "is_gem": int(row.get("is_gem")) if "is_gem" in df.columns and pd.notnull(row.get("is_gem")) else 0,
             "gem_score": float(row.get("gem_score")) if "gem_score" in df.columns and pd.notnull(row.get("gem_score")) else 0.0,
+            "place_id": str(row["place_id"]) if pd.notnull(row.get("place_id")) else "",
+            "website": str(row["website"]) if pd.notnull(row.get("website")) and str(row.get("website")) != "nan" else "",
         }
         data_list.append(item)
     except (ValueError, TypeError):
@@ -128,7 +257,7 @@ html_content = f"""
 <!DOCTYPE html>
 <html>
 <head>
-    <title>{args.city_name.capitalize()} Restaurant Map</title>
+    <title>{args.city_name.replace("_", " ").title()} Restaurant Map</title>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     
@@ -397,9 +526,27 @@ html_content = f"""
         }}
         .stats strong {{ color: #1a1a1a; font-size: 16px; display: block; margin-bottom: 4px; }}
 
+        .legend-header {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 10px 0; }}
+        .legend-header h2 {{ margin: 0; }}
+        .legend-actions {{ display: flex; gap: 8px; margin: 0; }}
+        .legend-actions button {{
+            padding: 4px 8px;
+            border: 1px solid #e0e0e0;
+            background: white;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 11px;
+            font-weight: 600;
+            line-height: 1;
+            white-space: nowrap;
+            transition: all 0.2s;
+        }}
+        .legend-actions button:hover {{ background: #f0f0f0; }}
+
         .legend {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; max-height: 150px; overflow-y: auto; }}
-        .legend-item {{ display: flex; align-items: center; font-size: 12px; color: #555; cursor: pointer; padding: 2px; border-radius: 4px; }}
+        .legend-item {{ display: flex; align-items: center; font-size: 12px; color: #555; cursor: pointer; padding: 2px; border-radius: 4px; user-select: none; }}
         .legend-item:hover {{ background: #f0f0f0; }}
+        .legend-item.inactive {{ opacity: 0.35; }}
         .color-dot {{ width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; flex-shrink: 0; }}
 
         /* Popup Styling */
@@ -411,14 +558,18 @@ html_content = f"""
         .popup-meta {{ display: flex; justify-content: space-between; margin-bottom: 8px; color: #666; }}
         .popup-rating {{ font-weight: 600; color: #1a1a1a; display: flex; align-items: center; gap: 4px; }}
         .star-icon {{ color: #f59e0b; }}
-        .popup-link {{ 
-            display: block; 
-            margin-top: 12px; 
-            text-align: center; 
-            background: #f0f0f0; 
-            color: #333; 
-            text-decoration: none; 
-            padding: 8px; 
+        .popup-links {{
+            display: flex;
+            gap: 8px;
+            margin-top: 12px;
+        }}
+        .popup-link {{
+            flex: 1;
+            text-align: center;
+            background: #f0f0f0;
+            color: #333;
+            text-decoration: none;
+            padding: 8px;
             border-radius: 6px; 
             font-weight: 500;
             transition: background 0.2s;
@@ -480,7 +631,7 @@ html_content = f"""
             <div class="step-icon">🔍</div>
             <div>
                 <strong>Filter & Search</strong>
-                <p style="margin: 5px 0 0 0; color: #666; font-size: 13px;">Use the sidebar to filter by suburb, cuisine, price, rating, or search for a specific restaurant name.</p>
+                <p style="margin: 5px 0 0 0; color: #666; font-size: 13px;">Use the sidebar to filter by suburb or borough, cuisine, price, rating, or search for a specific restaurant name.</p>
             </div>
         </div>
 
@@ -488,7 +639,7 @@ html_content = f"""
             <div class="step-icon">🎨</div>
             <div>
                 <strong>Explore Cuisines</strong>
-                <p style="margin: 5px 0 0 0; color: #666; font-size: 13px;">Click items in the "Cuisines Legend" to instantly filter the map to that specific cuisine type.</p>
+                <p style="margin: 5px 0 0 0; color: #666; font-size: 13px;">Click cuisines in the "Cuisines Legend" to show/hide them on the map, or use the Select all / Deselect all button.</p>
             </div>
         </div>
         
@@ -498,7 +649,7 @@ html_content = f"""
 
 <div id="sidebar">
     <div class="control-section">
-        <h1>{args.city_name.capitalize()} Food Map</h1>
+        <h1>{args.city_name.replace("_", " ").title()} Food Map</h1>
         <div style="font-size: 11px; color: #999; margin-top: 4px;">
             Created by <a href="https://www.ysouilmi.com/" target="_blank" style="color: #666; text-decoration: none; font-weight: 500;">Yassine Souilmi</a> using modified code from <a href="https://laurenleek.eu" target="_blank" style="color: #666; text-decoration: none; font-weight: 500;">Lauren Leek</a>
         </div>
@@ -530,9 +681,16 @@ html_content = f"""
             </select>
         </div>
 
+        {'''<div style="margin-bottom: 15px;">
+            <label style="display:block; font-size:12px; font-weight:500; margin-bottom:5px;">Borough</label>
+            <select id="boroughSelect" onchange="onBoroughChange()">
+                <option value="All">All Boroughs</option>
+            </select>
+        </div>''' if has_boroughs else ''}
+
         <div style="margin-bottom: 15px;">
             <label style="display:block; font-size:12px; font-weight:500; margin-bottom:5px;">Cuisine</label>
-            <select id="cuisineSelect" onchange="updateMap()">
+            <select id="cuisineSelect" onchange="onCuisineChange()">
                 <option value="All">All Cuisines</option>
             </select>
         </div>
@@ -557,15 +715,20 @@ html_content = f"""
     <div class="control-section">
         <h2>Price Level</h2>
         <div class="price-buttons" id="priceFilters">
-            <div class="price-btn active" onclick="togglePrice(1, this)">$</div>
-            <div class="price-btn active" onclick="togglePrice(2, this)">$$</div>
-            <div class="price-btn active" onclick="togglePrice(3, this)">$$$</div>
-            <div class="price-btn active" onclick="togglePrice(4, this)">$$$$</div>
+            <div class="price-btn active" onclick="togglePrice(1, this)">{currency_symbol}</div>
+            <div class="price-btn active" onclick="togglePrice(2, this)">{currency_symbol * 2}</div>
+            <div class="price-btn active" onclick="togglePrice(3, this)">{currency_symbol * 3}</div>
+            <div class="price-btn active" onclick="togglePrice(4, this)">{currency_symbol * 4}</div>
         </div>
     </div>
 
     <div class="control-section">
-        <h2>Cuisines Legend</h2>
+        <div class="legend-header">
+            <h2>Cuisines Legend</h2>
+            <div class="legend-actions">
+                <button id="toggleAllCuisinesBtn" onclick="toggleAllCuisines()">Deselect all</button>
+            </div>
+        </div>
         <div id="legend" class="legend"></div>
     </div>
 
@@ -590,11 +753,14 @@ html_content = f"""
     var restaurants = {json.dumps(data_list)};
     var suburbCenters = {json.dumps(suburb_centers)};
     var allSuburbs = {json.dumps(all_suburb_names)};
+    var boroughCenters = {json.dumps(borough_centers)};
+    var allBoroughs = {json.dumps(all_borough_names)};
     var dataBounds = {json.dumps(data_bounds)};
     
     // --- State ---
     var activePrices = [1, 2, 3, 4];
     var hasGemFlag = restaurants.some(function(r) {{ return r.is_gem === 1; }});
+    var activeCuisines = new Set();
     
     // --- Map Init ---
     var map = L.map('map', {{preferCanvas: true, zoomControl: false}}).setView([-34.9105, 138.5633], 12);
@@ -653,6 +819,11 @@ html_content = f"""
     var uniqueSuburbs = (allSuburbs && allSuburbs.length)
         ? [...allSuburbs]
         : [...new Set(restaurants.map(r => r.suburb))].sort();
+    // Populate borough dropdown from the GeoJSON list (all boroughs),
+    // but fall back to restaurant-derived boroughs if GeoJSON load failed.
+    var uniqueBoroughs = (allBoroughs && allBoroughs.length)
+        ? [...allBoroughs]
+        : [...new Set(restaurants.map(r => r.borough))].sort();
 
     // Pin key cuisines to the top so they're always visible in the dropdown/legend
     var cuisinePriority = {{ "Pub": 0, "British": 1 }};
@@ -694,17 +865,76 @@ html_content = f"""
         suburbSelect.appendChild(opt);
     }});
 
+    activeCuisines = new Set(uniqueCuisines);
+
+    var boroughSelect = document.getElementById('boroughSelect');
+    if (boroughSelect) {{
+        uniqueBoroughs.forEach(b => {{
+            if (b === "Unknown") return;
+            var opt = document.createElement('option');
+            opt.value = b;
+            opt.innerHTML = b;
+            boroughSelect.appendChild(opt);
+        }});
+    }}
+
     var legend = document.getElementById('legend');
     uniqueCuisines.forEach(c => {{
         var item = document.createElement('div');
         item.className = 'legend-item';
+        item.dataset.cuisine = c;
         item.innerHTML = `<div class="color-dot" style="background:${{cuisineColors[c]}}"></div>${{c}}`;
         item.onclick = () => {{
-            select.value = c;
+            select.value = "All";
+            if (activeCuisines.has(c)) {{
+                activeCuisines.delete(c);
+            }} else {{
+                activeCuisines.add(c);
+            }}
+            updateLegendUI();
+            updateToggleAllCuisinesButton();
             updateMap();
         }};
         legend.appendChild(item);
     }});
+
+    function updateLegendUI() {{
+        var items = document.querySelectorAll('#legend .legend-item');
+        items.forEach(el => {{
+            var c = el.dataset.cuisine;
+            el.classList.toggle('inactive', !activeCuisines.has(c));
+        }});
+    }}
+
+    function updateToggleAllCuisinesButton() {{
+        var btn = document.getElementById('toggleAllCuisinesBtn');
+        if (!btn) return;
+        btn.innerText = (activeCuisines.size === uniqueCuisines.length) ? 'Deselect all' : 'Select all';
+    }}
+
+    function toggleAllCuisines() {{
+        if (activeCuisines.size === uniqueCuisines.length) {{
+            activeCuisines = new Set();
+        }} else {{
+            activeCuisines = new Set(uniqueCuisines);
+        }}
+        select.value = "All";
+        updateLegendUI();
+        updateToggleAllCuisinesButton();
+        updateMap();
+    }}
+
+    function onCuisineChange() {{
+        var selectedCuisine = document.getElementById('cuisineSelect').value;
+        if (selectedCuisine === "All") {{
+            activeCuisines = new Set(uniqueCuisines);
+        }} else {{
+            activeCuisines = new Set([selectedCuisine]);
+        }}
+        updateLegendUI();
+        updateToggleAllCuisinesButton();
+        updateMap();
+    }}
 
     // --- Logic ---
     function togglePrice(level, btn) {{
@@ -749,11 +979,26 @@ html_content = f"""
                 duration: 1.5
             }});
         }} else if (s === "All") {{
-            // Reset to Adelaide view
-            map.flyTo([-34.9105, 138.5633], 11, {{
+            // Reset to the initial view covering all points
+            try {{ map.fitBounds(dataBounds, {{ padding: [30, 30] }}); }} catch (e) {{}}
+        }}
+        updateMap();
+    }}
+
+    function onBoroughChange() {{
+        var boroughEl = document.getElementById('boroughSelect');
+        if (!boroughEl) return;
+        var b = boroughEl.value;
+        if (b !== "All" && boroughCenters[b]) {{
+            // Fly to borough centroid
+            // Zoom level 13 is usually good for a borough view
+            map.flyTo(boroughCenters[b], 13, {{
                 animate: true,
                 duration: 1.5
             }});
+        }} else if (b === "All") {{
+            // Reset to the initial view covering all points
+            try {{ map.fitBounds(dataBounds, {{ padding: [30, 30] }}); }} catch (e) {{}}
         }}
         updateMap();
     }}
@@ -771,6 +1016,8 @@ html_content = f"""
     function updateMap() {{
         var selectedCuisine = document.getElementById('cuisineSelect').value;
         var selectedSuburb = document.getElementById('suburbSelect').value;
+        var boroughEl = document.getElementById('boroughSelect');
+        var selectedBorough = boroughEl ? boroughEl.value : "All";
         var minRating = parseFloat(document.getElementById('ratingRange').value);
         var minReviews = parseInt(document.getElementById('reviewRange').value);
         var searchText = document.getElementById('searchInput').value.toLowerCase();
@@ -799,8 +1046,13 @@ html_content = f"""
                 }}
             }}
 
-            if (selectedCuisine !== "All" && r.cuisine_group !== selectedCuisine) return;
+            if (selectedCuisine !== "All") {{
+                if (r.cuisine_group !== selectedCuisine) return;
+            }} else {{
+                if (!activeCuisines.has(r.cuisine_group)) return;
+            }}
             if (selectedSuburb !== "All" && r.suburb !== selectedSuburb) return;
+            if (selectedBorough !== "All" && r.borough !== selectedBorough) return;
             if (r.rating < minRating) return;
             if (r.reviews < minReviews) return;
             if (!activePrices.includes(r.price)) return;
@@ -835,12 +1087,19 @@ html_content = f"""
                 }});
             }}
             
-            var priceStr = r.price > 0 ? '$'.repeat(r.price) : '?';
+            var priceStr = r.price > 0 ? '{currency_symbol}'.repeat(r.price) : '?';
             var hypeBadge = "";
             if (isGem || r.hype_residual > 0.1) {{
                 hypeBadge = `<span class="underrated-badge" title="Model thinks this place is underrated by about ${{r.hype_residual}} stars">💎 +${{r.hype_residual}}</span>`;
             }}
             
+            var mapsUrl = r.place_id
+                ? `https://www.google.com/maps/place/?q=place_id:${{r.place_id}}`
+                : `https://www.google.com/maps/search/?api=1&query=${{r.lat}},${{r.lon}}`;
+            var websiteLink = r.website
+                ? `<a href="${{r.website}}" target="_blank" class="popup-link">Website</a>`
+                : '';
+
             var popupContent = `
                 <div class="popup-header" style="${{showUnderrated ? 'background:'+color : ''}}">
                     <h3 class="popup-title">${{r.name}}</h3>
@@ -851,14 +1110,15 @@ html_content = f"""
                         <span>${{priceStr}}</span>
                     </div>
                     <div class="popup-rating">
-                        <span class="star-icon">★</span> ${{r.rating}} 
+                        <span class="star-icon">★</span> ${{r.rating}}
                         <span style="color:#888; font-weight:400; font-size:12px; margin-left:4px;">(${{r.reviews}} reviews)</span>
                         ${{hypeBadge}}
                     </div>
                     <p style="margin: 8px 0 0 0; color: #555;">${{r.vicinity}}</p>
-                    <a href="https://www.google.com/maps/search/?api=1&query=${{r.lat}},${{r.lon}}" target="_blank" class="popup-link">
-                        Get Directions
-                    </a>
+                    <div class="popup-links">
+                        <a href="${{mapsUrl}}" target="_blank" class="popup-link">View on Google Maps</a>
+                        ${{websiteLink}}
+                    </div>
                 </div>
             `;
             
@@ -870,6 +1130,8 @@ html_content = f"""
     }}
     
     // Initial Load
+    updateLegendUI();
+    updateToggleAllCuisinesButton();
     updateMap();
     
     // Show help modal on startup
